@@ -1,0 +1,135 @@
+Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+SPDX-License-Identifier: MIT-0
+
+MOS-Video — CloudWatch Metric Math
+==================================
+
+Add these metrics to a CloudWatch graph for your MediaLive channel.
+Period: 60 seconds. Statistic as shown. Set each metric's Id as listed.
+
+  Id   Metric                          Statistic   Requires
+  ---  ------------------------------  ----------  --------------------
+  m8   DroppedFrames                   Sum         —
+  m9   FillMsec                        Maximum     —
+  m10  SvqTime                         Maximum     —
+  m11  MinMQCS                         Minimum     CMAF Ingest output
+  m12  MqcsVideoFrameDrops             Minimum     CMAF Ingest output
+  m13  MqcsFreezeFrameDetected         Minimum     CMAF Ingest output
+  m14  MqcsSvq                         Minimum     CMAF Ingest output
+  m15  MqcsBlackFrameDetected          Minimum     CMAF Ingest output
+  m16  MqcsFillFrameInsertion          Minimum     CMAF Ingest output
+  m17  MqcsContinuityCounterErrors     Minimum     CMAF Ingest output
+
+Dimensions: ChannelId, Pipeline.
+
+The Mqcs* metrics require a CMAF Ingest output group on the channel. The
+FILL(m,100) guards below make the expression safe without one: FILL
+substitutes 100 where a metric reported no datapoint, which normalises
+to the best-case 1.0. CloudWatch has no ISPRESENT function; FILL is the
+documented way to handle a missing datapoint.
+
+
+Expressions
+-----------
+Display only MOS_V; keep the components hidden until a drop needs
+decomposing.
+
+  drop_rate    IF(m8 > 0, m8/(FPS*60), 0)        <- replace FPS, see below
+  vfd_norm     (100-FILL(m12,100))/100
+  fdr          drop_rate*0.5 + vfd_norm*0.5
+  FDS          1 - IF(fdr > 1, 1, fdr)
+
+  freeze_norm  FILL(m13,100)/100
+  fill_pen     IF(m9/30000 > 1, 1, m9/30000)
+  FFS          freeze_norm*0.7 + (1-fill_pen)*0.3
+
+  svq_norm     FILL(m14,100)/100
+  svq_pen      IF(m10/100 > 1, 1, m10/100)
+  EQS          (1 - svq_pen)*0.5 + svq_norm*0.5
+
+  black_norm   FILL(m15,100)/100
+  fillfr_norm  FILL(m16,100)/100
+  cc_norm      FILL(m17,100)/100
+  CIS          black_norm*0.35 + fillfr_norm*0.35 + cc_norm*0.30
+
+  MNS          FILL(m11,100)/100
+
+  VQI          FDS*0.35 + FFS*0.25 + EQS*0.20 + CIS*0.15 + MNS*0.05
+  MOS_raw      1.0 + (VQI^0.9) * 3.5
+  MOS_V        IF(MOS_raw > 4.5, 4.5, IF(MOS_raw < 1.0, 1.0, MOS_raw))
+
+
+Why the clamps use IF and not MIN/MAX
+-------------------------------------
+CloudWatch Metric Math has no two-argument scalar MIN(x, y) or MAX(x, y).
+MIN and MAX take a single time series, returning a scalar, or an array of
+time series, returning a time series. Writing MIN(1, m9/30000) looks
+reasonable and even passes cfn-lint, but CloudWatch rejects it:
+
+    Unsupported operand type(s) for MIN: '[Scalar, TimeSeries]'
+
+The documented way to clamp a time series against a constant is IF with a
+comparison operator, in the form IF(TS ComparisonOperator S, S, TS):
+
+    upper bound   MIN(x, hi)           ->  IF(x > hi, hi, x)
+    lower bound   MAX(lo, x)           ->  IF(x < lo, lo, x)
+    both          MAX(lo, MIN(hi, x))  ->  IF(x > hi, hi, IF(x < lo, lo, x))
+
+Because IF repeats its argument, a clamped value that is used more than
+once is cheaper to give its own expression id. That is why fdr, fill_pen
+and svq_pen exist as separate rows above.
+
+Reference:
+https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/using-metric-math.html
+
+
+ADJUST BEFORE USE
+-----------------
+The drop_rate expression carries the placeholder FPS, not a number. It
+will NOT evaluate until you replace it:
+
+    IF(m8 > 0, m8/(FPS*60), 0)
+                  ^^^
+This is deliberate. Earlier versions shipped 30 here, which is the most
+common broadcast rate and therefore reads as a safe default to exactly
+the 50 and 60 fps broadcasters it mistunes. A placeholder that fails to
+parse is better than a number that is quietly wrong.
+
+Substitute your channel's output frame rate:
+
+    25 fps      ->  m8/(25*60)
+    29.97 fps   ->  m8/(29.97*60)
+    30 fps      ->  m8/(30*60)
+    50 fps      ->  m8/(50*60)
+    59.94 fps   ->  m8/(59.94*60)
+    60 fps      ->  m8/(60*60)
+
+Read the real value from the channel rather than assuming:
+
+    aws medialive describe-channel --channel-id <id> --query \
+      'EncoderSettings.VideoDescriptions[].CodecSettings.H264Settings.[FramerateNumerator,FramerateDenominator]'
+
+Divide numerator by denominator, and enter fractional rates as they are.
+29.97 and 59.94 are standard across North America and Japan; rounding
+29.97 to 30 reintroduces a smaller version of the same error.
+
+A wrong value mistunes the score silently and in both directions: 30 on
+a 60 fps channel understates the drop rate by half, and 30 on a 25 fps
+channel overstates it. Nothing downstream can validate this against the
+channel, so confirm it during your own testing.
+
+Note that the 30000 in fill_pen is NOT a frame rate - it is 30 seconds
+in milliseconds, the fill-frame saturation point. Leave it alone.
+
+
+Component weights
+-----------------
+  FDS  35%   frame continuity      most noticeable to viewers
+  FFS  25%   freeze events
+  EQS  20%   encoder quality stress
+  CIS  15%   content integrity
+  MNS   5%   MinMQCS cross-check   components already counted individually
+
+These sum to 1.0. They derive from operational experience rather than a
+scored subjective dataset — calibrate against your own QC observations
+before trusting a threshold in production.

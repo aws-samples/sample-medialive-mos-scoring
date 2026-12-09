@@ -1,0 +1,166 @@
+Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+SPDX-License-Identifier: MIT-0
+
+MOS-Audio — CloudWatch Metric Math
+==================================
+
+Add these metrics to a CloudWatch graph for your MediaLive channel.
+Period: 60 seconds. Statistic as shown. Set each metric's Id as listed.
+
+  Id  Metric                      Statistic   Dimensions
+  --  --------------------------  ----------  --------------------------
+  m1  RtpPacketsLost              Sum         ChannelId, Pipeline
+  m2  RtpPacketsReceived          Sum         ChannelId, Pipeline
+  m5  OutputAudioLevelDbfs        Minimum     + AudioDescriptionName
+  m6  OutputAudioLevelDbfs        Maximum     + AudioDescriptionName
+  m7  OutputAudioLevelLkfs        Average     + AudioDescriptionName
+  m9  FillMsec                    Maximum     ChannelId, Pipeline
+
+Namespace is AWS/MediaLive for all six.
+
+The two audio-level metrics are NOT interchangeable with the others on
+dimensions. OutputAudioLevelDbfs and OutputAudioLevelLkfs are published
+only under the dimension set AudioDescriptionName + ChannelId + Pipeline:
+
+  https://docs.aws.amazon.com/medialive/latest/ug/eml-metrics-output-metrics.html
+
+Query them with ChannelId + Pipeline alone and CloudWatch returns no
+datapoints. Nothing errors: ADP and SCP simply stop seeing the audio, and
+because missing values coerce to 0 in arithmetic the score still renders.
+That is a silent failure, so check m5/m6/m7 return data before trusting
+a score.
+
+Get the name from the channel:
+
+  aws medialive describe-channel --channel-id <id> \
+    --query 'EncoderSettings.AudioDescriptions[].Name'
+
+A channel with several audio descriptions (multi-language, or a described
+-audio track) publishes one set per description. Score each separately;
+averaging across them hides a fault on one track.
+
+
+Expressions
+-----------
+Add each as a separate math expression. Display only MOS_A; keep the rest
+hidden until a drop needs decomposing.
+
+  gate     IF(FILL(m5,-1e9) > -9e8, 1, 0) * IF(FILL(m6,-1e9) > -9e8, 1, 0)
+             * IF(FILL(m7,-1e9) > -9e8, 1, 0) * IF(FILL(m9,-1e9) > -9e8, 1, 0)
+  PLR      IF(FILL(m1,0)+FILL(m2,0) > 0,
+             FILL(m1,0)/(FILL(m1,0)+FILL(m2,0))*100, 0)
+  Ie       IF(PLR == 0, 0, (30 * PLR) / (PLR + 10))
+  FP       IF(FILL(m9,0)/60000 > 1, 1, FILL(m9,0)/60000) * 20
+  ADP      IF(ABS(FILL(m7,-23) - (-23)) / 6 > 1, 1,
+             ABS(FILL(m7,-23) - (-23)) / 6) * 10
+  SCP      IF(FILL(m5,-20) <= -60, 5, 0) + IF(FILL(m6,-6) >= -1, 5, 0)
+  R_raw    TIME_SERIES(93.2) - Ie - FP - ADP - SCP
+  R        IF(R_raw > 100, 100, IF(R_raw < 0, 0, R_raw))
+  MOS_raw  1 + 0.035*R + R*(R-60)*(100-R)*7e-6
+  MOS_A    IF(gate > 0, IF(MOS_raw > 4.5, 4.5, IF(MOS_raw < 1, 1, MOS_raw)))
+
+
+No score is better than a wrong score
+-------------------------------------
+MOS_A is emitted only when every REQUIRED input published a datapoint.
+
+  Required   m5, m6 (OutputAudioLevelDbfs), m7 (OutputAudioLevelLkfs),
+             m9 (FillMsec)
+  Optional   m1, m2 (RtpPackets*) - absent on any non-RTP input, which
+             means no loss signal rather than no audio, so they are
+             FILLed to 0 and the packet-loss term becomes zero
+
+gate multiplies four presence flags, each built with FILL to a sentinel so
+the flag always has a datapoint and can therefore be tested. MOS_A wraps
+the score in IF(gate > 0, ...) with the false branch OMITTED, which the
+documentation defines as dropping the datapoint. On an unscoreable channel
+you get a gap in the graph, not a number. Pair it with an alarm set to
+TreatMissingData: notBreaching and the alarm stays quiet.
+
+Why not just FILL the audio metrics to best-case values? Because then a
+genuinely dead audio path would score 4.41 "Excellent". Suppressing is
+honest in both directions: never a false Bad, never a false Excellent.
+
+
+Why TIME_SERIES(93.2) and not a bare 93.2
+-----------------------------------------
+Empty series do NOT simply count as zero. Measured against a live channel:
+
+  93.2 - <empty>                 ->  NO DATA   (whole expression dropped)
+  93.2 - <empty> - <real 0.0>    ->  0.0000    (the 93.2 base is LOST)
+  TIME_SERIES(93.2) - <empty>    ->  93.2000   (anchoring preserves it)
+
+The behaviour is positional. A bare scalar combined with an empty series
+drops the expression, but as soon as any operand is a real series the empty
+one behaves as 0 - and the scalar already consumed does not come back. With
+the old form, an absent Ie made R_raw evaluate to -(FP+ADP+SCP), so R
+clamped to 0 and MOS floored at 1.0 on a healthy channel.
+
+Anchoring the base with TIME_SERIES and FILLing every optional term means
+no term can be empty and the base cannot vanish.
+
+
+Why the clamps use IF and not MIN/MAX
+-------------------------------------
+CloudWatch Metric Math has no two-argument scalar MIN(x, y) or MAX(x, y).
+MIN and MAX take a single time series, returning a scalar, or an array of
+time series, returning a time series. Writing MIN(m9/60000, 1) looks
+reasonable and even passes cfn-lint, but CloudWatch rejects it:
+
+    Unsupported operand type(s) for MIN: '[Scalar, TimeSeries]'
+
+The documented way to clamp a time series against a constant is IF with a
+comparison operator, in the form IF(TS ComparisonOperator S, S, TS):
+
+    upper bound   MIN(x, hi)           ->  IF(x > hi, hi, x)
+    lower bound   MAX(lo, x)           ->  IF(x < lo, lo, x)
+    both          MAX(lo, MIN(hi, x))  ->  IF(x > hi, hi, IF(x < lo, lo, x))
+
+Reference:
+https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/using-metric-math.html
+
+
+Single-expression form
+----------------------
+If you would rather not create intermediate expressions, this is the same
+calculation inlined. Because each clamp repeats its argument, inlining R
+four times makes this long and hard to read; prefer the stepwise form and
+use this only when you cannot add expression rows.
+
+  IF(1 + 0.035*R + R*(R-60)*(100-R)*7e-6 > 4.5, 4.5,
+    IF(1 + 0.035*R + R*(R-60)*(100-R)*7e-6 < 1, 1,
+       1 + 0.035*R + R*(R-60)*(100-R)*7e-6))
+
+where R, expanded, is:
+
+  IF(93.2
+      - IF(m1+m2 > 0, (30*(m1/(m1+m2)*100))/((m1/(m1+m2)*100)+10), 0)
+      - IF(m9/60000 > 1, 1, m9/60000)*20
+      - IF(ABS(m7 - (-23))/6 > 1, 1, ABS(m7 - (-23))/6)*10
+      - (IF(m5 <= -60, 5, 0) + IF(m6 >= -1, 5, 0)) < 0,
+     0,
+     93.2
+      - IF(m1+m2 > 0, (30*(m1/(m1+m2)*100))/((m1/(m1+m2)*100)+10), 0)
+      - IF(m9/60000 > 1, 1, m9/60000)*20
+      - IF(ABS(m7 - (-23))/6 > 1, 1, ABS(m7 - (-23))/6)*10
+      - (IF(m5 <= -60, 5, 0) + IF(m6 >= -1, 5, 0)))
+
+The upper clamp on R is omitted here because R cannot exceed 93.2: the base
+is 93.2 and every term subtracts. The lower clamp is likewise unreachable,
+since the four penalties cap at 30 + 20 + 10 + 10 = 70, leaving R >= 23.2.
+Both are kept in the stepwise form above so it stays a faithful
+transcription of reference/mos_model.py.
+
+
+Notes
+-----
+* Non-RTP inputs (HLS pull, plain UDP) do not publish RtpPackets* metrics.
+  PLR then evaluates to 0. For a loss signal on those inputs, substitute:
+      PLR = m3/60*100        where m3 = ChannelInputErrorSeconds (Sum)
+
+* -23 LKFS is the EBU R 128 program loudness target. If your delivery spec
+  uses a different target (for example -24 LKFS for ATSC A/85), change the
+  -23 in the ADP expression.
+
+* Ie_max = 30 and Bpl = 10 are the published E-Model values for AAC at
+  128 kbps. Leave them unless you have measured values for your codec.

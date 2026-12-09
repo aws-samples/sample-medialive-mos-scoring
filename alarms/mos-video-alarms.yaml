@@ -1,0 +1,476 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+#
+# CloudWatch alarms for the MediaLive MOS-Video perceptual quality score.
+#
+# MOS-Video is a VMAF-inspired weighted composite: frame continuity (35%),
+# freeze events (25%), encoder stress (20%), content integrity (15%) and
+# MediaLive's own MQCS composite (5%), mapped to a 1.0-4.5 MOS value.
+#
+# Video warns at 3.5, the Fair/Poor band boundary, and the critical alarm sits
+# at 3.0. Audio warns slightly earlier at 3.6 - see mos-audio-alarms.yaml.
+#
+# Set OutputFrameRate to your channel's output frame rate. It is the
+# DroppedFrames denominator; leaving it at 30 on a 60 fps channel understates
+# the frame-drop rate by half. The stack echoes the value back as an output so
+# you can confirm it.
+#
+# These alarms reference 10 metrics, the hard CloudWatch limit for a
+# metric-math alarm, so the component expressions are condensed relative to
+# ../metric-math/mos-video.txt (intermediate normalisations are inlined). The
+# arithmetic is identical - ../reference/verify.py checks the condensed form
+# against the reference model.
+#
+# The structure is 10 metrics and 9 expressions, against CloudWatch limits of
+# 10 metrics and 10 expressions. Only one expression slot is spare, so adding
+# a component here means inlining another one.
+#
+# Clamps use IF, not MIN/MAX. CloudWatch Metric Math has no two-argument
+# scalar MIN(x, y) or MAX(x, y): MIN and MAX take a single time series or an
+# array of them. Writing MIN(1, m9/30000) is rejected at deploy time with
+# "Unsupported operand type(s) for MIN: '[Scalar, TimeSeries]'". The
+# documented clamp is IF(TS ComparisonOperator S, S, TS), so an upper bound
+# becomes IF(x > hi, hi, x) and a two-sided clamp nests two IFs. The frame
+# drop ratio needed its own expression id (fdr) because the clamped value is
+# referenced twice. See
+# https://docs.aws.amazon.com/AmazonCloudWatch/latest/monitoring/using-metric-math.html
+#
+# The Mqcs* metrics require a CMAF Ingest output group delivering to
+# MediaPackage. Without one they report no datapoints, the FILL(m,100) guards
+# fall back to best-case, and the score still works from DroppedFrames,
+# FillMsec and SvqTime alone. Treat such scores as a floor on impairment.
+#
+# Warning alarms require three consecutive breaching periods; critical alarms
+# require two. A single 60-second dip during a scene change or ad insertion is
+# not worth a page, but three minutes of degradation during a live event is.
+#
+# TreatMissingData is notBreaching so an idle channel between events does not
+# alarm.
+#
+# Deploy one stack per pipeline on a redundant channel, changing Pipeline and
+# the stack name.
+
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  MOS-Video perceptual quality alarms for an AWS Elemental MediaLive
+  channel, computed with CloudWatch Metric Math over native metrics.
+
+Parameters:
+  ChannelId:
+    Type: String
+    Description: MediaLive channel ID
+  Pipeline:
+    Type: String
+    Default: '0'
+    AllowedValues: ['0', '1']
+    Description: Pipeline to monitor
+  AlarmTopicArn:
+    Type: String
+    Description: SNS topic ARN for alarm notifications
+  OutputFrameRate:
+    Type: Number
+    MinValue: 1
+    Description: >
+      REQUIRED, no default. Channel output frame rate, used as the
+      DroppedFrames denominator in MOS-Video. Read it from your channel with
+      'aws medialive describe-channel --channel-id <id> --query
+      EncoderSettings.VideoDescriptions[].CodecSettings.H264Settings' and
+      divide FramerateNumerator by FramerateDenominator. Common values are
+      25, 29.97, 30, 50, 59.94 and 60; fractional rates are accepted, so
+      enter 29.97 rather than rounding to 30. A wrong value mistunes the
+      alarm silently and in either direction - 30 on a 60 fps channel
+      understates the frame-drop rate by half, and 30 on a 25 fps channel
+      overstates it. Nothing in this template can validate the value against
+      the channel, so confirm it during your own testing.
+
+Resources:
+
+  MosVideoWarning:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'MOS_Video_Warning-${ChannelId}-p${Pipeline}'
+      AlarmDescription: >
+        MediaLive video MOS below Fair - check DroppedFrames and SvqTime.
+      ComparisonOperator: LessThanThreshold
+      Threshold: 3.5
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 3
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopicArn]
+      OKActions: [!Ref AlarmTopicArn]
+      Metrics:
+        - Id: mos_v
+          Label: MOS-Video
+          ReturnData: true
+          Expression: >-
+            IF(mos_raw > 4.5, 4.5, IF(mos_raw < 1.0, 1.0, mos_raw))
+        - Id: mos_raw
+          Label: MOS before clamp
+          ReturnData: false
+          Expression: '1.0 + (vqi^0.9) * 3.5'
+        - Id: vqi
+          Label: Video quality index
+          ReturnData: false
+          Expression: 'fds*0.35 + ffs*0.25 + eqs*0.20 + cis*0.15 + mns*0.05'
+        - Id: fds
+          Label: Frame drop score
+          ReturnData: false
+          Expression: '1 - IF(fdr > 1, 1, fdr)'
+        - Id: fdr
+          Label: Frame drop ratio
+          ReturnData: false
+          Expression: !Sub
+            - 'IF(m8 > 0, m8/(${FPS}*60), 0)*0.5
+              + (100-FILL(m12,100))/100*0.5'
+            - FPS: !Ref OutputFrameRate
+        - Id: ffs
+          Label: Freeze frame score
+          ReturnData: false
+          Expression: >-
+            FILL(m13,100)/100*0.7
+            + (1 - IF(m9/30000 > 1, 1, m9/30000))*0.3
+        - Id: eqs
+          Label: Encoder quality score
+          ReturnData: false
+          Expression: >-
+            (1 - IF(m10/100 > 1, 1, m10/100))*0.5
+            + FILL(m14,100)/100*0.5
+        - Id: cis
+          Label: Content integrity score
+          ReturnData: false
+          Expression: >-
+            FILL(m15,100)/100*0.35
+            + FILL(m16,100)/100*0.35
+            + FILL(m17,100)/100*0.30
+        - Id: mns
+          Label: MQCS normalised score
+          ReturnData: false
+          Expression: 'FILL(m11,100)/100'
+        - Id: m8
+          ReturnData: false
+          MetricStat:
+            Stat: Sum
+            Period: 60
+            Metric:
+              Namespace: AWS/MediaLive
+              MetricName: DroppedFrames
+              Dimensions:
+                - Name: ChannelId
+                  Value: !Ref ChannelId
+                - Name: Pipeline
+                  Value: !Ref Pipeline
+        - Id: m9
+          ReturnData: false
+          MetricStat:
+            Stat: Maximum
+            Period: 60
+            Metric:
+              Namespace: AWS/MediaLive
+              MetricName: FillMsec
+              Dimensions:
+                - Name: ChannelId
+                  Value: !Ref ChannelId
+                - Name: Pipeline
+                  Value: !Ref Pipeline
+        - Id: m10
+          ReturnData: false
+          MetricStat:
+            Stat: Maximum
+            Period: 60
+            Metric:
+              Namespace: AWS/MediaLive
+              MetricName: SvqTime
+              Dimensions:
+                - Name: ChannelId
+                  Value: !Ref ChannelId
+                - Name: Pipeline
+                  Value: !Ref Pipeline
+        - Id: m11
+          ReturnData: false
+          MetricStat:
+            Stat: Minimum
+            Period: 60
+            Metric:
+              Namespace: AWS/MediaLive
+              MetricName: MinMQCS
+              Dimensions:
+                - Name: ChannelId
+                  Value: !Ref ChannelId
+                - Name: Pipeline
+                  Value: !Ref Pipeline
+        - Id: m12
+          ReturnData: false
+          MetricStat:
+            Stat: Minimum
+            Period: 60
+            Metric:
+              Namespace: AWS/MediaLive
+              MetricName: MqcsVideoFrameDrops
+              Dimensions:
+                - Name: ChannelId
+                  Value: !Ref ChannelId
+                - Name: Pipeline
+                  Value: !Ref Pipeline
+        - Id: m13
+          ReturnData: false
+          MetricStat:
+            Stat: Minimum
+            Period: 60
+            Metric:
+              Namespace: AWS/MediaLive
+              MetricName: MqcsFreezeFrameDetected
+              Dimensions:
+                - Name: ChannelId
+                  Value: !Ref ChannelId
+                - Name: Pipeline
+                  Value: !Ref Pipeline
+        - Id: m14
+          ReturnData: false
+          MetricStat:
+            Stat: Minimum
+            Period: 60
+            Metric:
+              Namespace: AWS/MediaLive
+              MetricName: MqcsSvq
+              Dimensions:
+                - Name: ChannelId
+                  Value: !Ref ChannelId
+                - Name: Pipeline
+                  Value: !Ref Pipeline
+        - Id: m15
+          ReturnData: false
+          MetricStat:
+            Stat: Minimum
+            Period: 60
+            Metric:
+              Namespace: AWS/MediaLive
+              MetricName: MqcsBlackFrameDetected
+              Dimensions:
+                - Name: ChannelId
+                  Value: !Ref ChannelId
+                - Name: Pipeline
+                  Value: !Ref Pipeline
+        - Id: m16
+          ReturnData: false
+          MetricStat:
+            Stat: Minimum
+            Period: 60
+            Metric:
+              Namespace: AWS/MediaLive
+              MetricName: MqcsFillFrameInsertion
+              Dimensions:
+                - Name: ChannelId
+                  Value: !Ref ChannelId
+                - Name: Pipeline
+                  Value: !Ref Pipeline
+        - Id: m17
+          ReturnData: false
+          MetricStat:
+            Stat: Minimum
+            Period: 60
+            Metric:
+              Namespace: AWS/MediaLive
+              MetricName: MqcsContinuityCounterErrors
+              Dimensions:
+                - Name: ChannelId
+                  Value: !Ref ChannelId
+                - Name: Pipeline
+                  Value: !Ref Pipeline
+
+  MosVideoCritical:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub 'MOS_Video_Critical-${ChannelId}-p${Pipeline}'
+      AlarmDescription: >
+        MediaLive video MOS Poor/Bad - viewer impact likely, escalate to
+        input failover.
+      ComparisonOperator: LessThanThreshold
+      Threshold: 3.0
+      EvaluationPeriods: 2
+      DatapointsToAlarm: 2
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopicArn]
+      OKActions: [!Ref AlarmTopicArn]
+      Metrics:
+        - Id: mos_v
+          Label: MOS-Video
+          ReturnData: true
+          Expression: >-
+            IF(mos_raw > 4.5, 4.5, IF(mos_raw < 1.0, 1.0, mos_raw))
+        - Id: mos_raw
+          ReturnData: false
+          Expression: '1.0 + (vqi^0.9) * 3.5'
+        - Id: vqi
+          ReturnData: false
+          Expression: 'fds*0.35 + ffs*0.25 + eqs*0.20 + cis*0.15 + mns*0.05'
+        - Id: fds
+          ReturnData: false
+          Expression: '1 - IF(fdr > 1, 1, fdr)'
+        - Id: fdr
+          ReturnData: false
+          Expression: !Sub
+            - 'IF(m8 > 0, m8/(${FPS}*60), 0)*0.5
+              + (100-FILL(m12,100))/100*0.5'
+            - FPS: !Ref OutputFrameRate
+        - Id: ffs
+          ReturnData: false
+          Expression: >-
+            FILL(m13,100)/100*0.7
+            + (1 - IF(m9/30000 > 1, 1, m9/30000))*0.3
+        - Id: eqs
+          ReturnData: false
+          Expression: >-
+            (1 - IF(m10/100 > 1, 1, m10/100))*0.5
+            + FILL(m14,100)/100*0.5
+        - Id: cis
+          ReturnData: false
+          Expression: >-
+            FILL(m15,100)/100*0.35
+            + FILL(m16,100)/100*0.35
+            + FILL(m17,100)/100*0.30
+        - Id: mns
+          ReturnData: false
+          Expression: 'FILL(m11,100)/100'
+        - Id: m8
+          ReturnData: false
+          MetricStat:
+            Stat: Sum
+            Period: 60
+            Metric:
+              Namespace: AWS/MediaLive
+              MetricName: DroppedFrames
+              Dimensions:
+                - Name: ChannelId
+                  Value: !Ref ChannelId
+                - Name: Pipeline
+                  Value: !Ref Pipeline
+        - Id: m9
+          ReturnData: false
+          MetricStat:
+            Stat: Maximum
+            Period: 60
+            Metric:
+              Namespace: AWS/MediaLive
+              MetricName: FillMsec
+              Dimensions:
+                - Name: ChannelId
+                  Value: !Ref ChannelId
+                - Name: Pipeline
+                  Value: !Ref Pipeline
+        - Id: m10
+          ReturnData: false
+          MetricStat:
+            Stat: Maximum
+            Period: 60
+            Metric:
+              Namespace: AWS/MediaLive
+              MetricName: SvqTime
+              Dimensions:
+                - Name: ChannelId
+                  Value: !Ref ChannelId
+                - Name: Pipeline
+                  Value: !Ref Pipeline
+        - Id: m11
+          ReturnData: false
+          MetricStat:
+            Stat: Minimum
+            Period: 60
+            Metric:
+              Namespace: AWS/MediaLive
+              MetricName: MinMQCS
+              Dimensions:
+                - Name: ChannelId
+                  Value: !Ref ChannelId
+                - Name: Pipeline
+                  Value: !Ref Pipeline
+        - Id: m12
+          ReturnData: false
+          MetricStat:
+            Stat: Minimum
+            Period: 60
+            Metric:
+              Namespace: AWS/MediaLive
+              MetricName: MqcsVideoFrameDrops
+              Dimensions:
+                - Name: ChannelId
+                  Value: !Ref ChannelId
+                - Name: Pipeline
+                  Value: !Ref Pipeline
+        - Id: m13
+          ReturnData: false
+          MetricStat:
+            Stat: Minimum
+            Period: 60
+            Metric:
+              Namespace: AWS/MediaLive
+              MetricName: MqcsFreezeFrameDetected
+              Dimensions:
+                - Name: ChannelId
+                  Value: !Ref ChannelId
+                - Name: Pipeline
+                  Value: !Ref Pipeline
+        - Id: m14
+          ReturnData: false
+          MetricStat:
+            Stat: Minimum
+            Period: 60
+            Metric:
+              Namespace: AWS/MediaLive
+              MetricName: MqcsSvq
+              Dimensions:
+                - Name: ChannelId
+                  Value: !Ref ChannelId
+                - Name: Pipeline
+                  Value: !Ref Pipeline
+        - Id: m15
+          ReturnData: false
+          MetricStat:
+            Stat: Minimum
+            Period: 60
+            Metric:
+              Namespace: AWS/MediaLive
+              MetricName: MqcsBlackFrameDetected
+              Dimensions:
+                - Name: ChannelId
+                  Value: !Ref ChannelId
+                - Name: Pipeline
+                  Value: !Ref Pipeline
+        - Id: m16
+          ReturnData: false
+          MetricStat:
+            Stat: Minimum
+            Period: 60
+            Metric:
+              Namespace: AWS/MediaLive
+              MetricName: MqcsFillFrameInsertion
+              Dimensions:
+                - Name: ChannelId
+                  Value: !Ref ChannelId
+                - Name: Pipeline
+                  Value: !Ref Pipeline
+        - Id: m17
+          ReturnData: false
+          MetricStat:
+            Stat: Minimum
+            Period: 60
+            Metric:
+              Namespace: AWS/MediaLive
+              MetricName: MqcsContinuityCounterErrors
+              Dimensions:
+                - Name: ChannelId
+                  Value: !Ref ChannelId
+                - Name: Pipeline
+                  Value: !Ref Pipeline
+
+Outputs:
+  WarningAlarm:
+    Description: MOS-Video warning alarm name (fires below 3.5)
+    Value: !Ref MosVideoWarning
+  CriticalAlarm:
+    Description: MOS-Video critical alarm name (fires below 3.0)
+    Value: !Ref MosVideoCritical
+  FrameRateInUse:
+    Description: >
+      Frame rate used as the DroppedFrames denominator. Confirm this
+      matches the channel's output frame rate.
+    Value: !Ref OutputFrameRate
